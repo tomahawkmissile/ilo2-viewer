@@ -21,6 +21,34 @@ from OpenSSL import SSL, crypto
 
 SSL_OP_LEGACY_SERVER_CONNECT = 0x4
 
+# Cap the TCP segment size we advertise to the iLO. Paths through VPNs or
+# tunnels often have an MTU below 1500 while ICMP "fragmentation needed" is
+# blocked, so full-size segments from the iLO vanish and responses stall
+# after the first small TLS record. 1200 is safe for typical tunnel overhead.
+TCP_MSS = 1200
+
+
+def open_socket(hostname: str, port: int, timeout: float | None = 15) -> socket.socket:
+    """Create a TCP connection with a clamped MSS (must be set before connect)."""
+    last_err: OSError | None = None
+    for family, socktype, proto, _, addr in socket.getaddrinfo(
+        hostname, port, type=socket.SOCK_STREAM
+    ):
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if hasattr(socket, "TCP_MAXSEG"):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, TCP_MSS)
+                except OSError:
+                    pass
+            sock.settimeout(timeout)
+            sock.connect(addr)
+            return sock
+        except OSError as e:
+            last_err = e
+            sock.close()
+    raise last_err or OSError(f"could not resolve {hostname}")
+
 
 class _PyOpenSSLContext:
     """Wraps a pyOpenSSL SSL.Context to be usable by urllib3."""
@@ -28,7 +56,7 @@ class _PyOpenSSLContext:
     def __init__(self):
         self._ctx = SSL.Context(SSL.TLSv1_METHOD)
         self._ctx.set_options(SSL_OP_LEGACY_SERVER_CONNECT)
-        self._ctx.set_cipher_list(b"ALL:@SECLEVEL=0")
+        self._ctx.set_cipher_list(b"kRSA:ALL:@SECLEVEL=0")  # iLO2 takes ~20s for DHE
         self._ctx.set_verify(SSL.VERIFY_NONE, lambda *a: True)
 
     @property
@@ -89,10 +117,10 @@ def https_get(hostname: str, path: str, headers: dict[str, str] | None = None) -
     """
     ctx = SSL.Context(SSL.TLSv1_METHOD)
     ctx.set_options(SSL_OP_LEGACY_SERVER_CONNECT)
-    ctx.set_cipher_list(b"ALL:@SECLEVEL=0")
+    ctx.set_cipher_list(b"kRSA:ALL:@SECLEVEL=0")  # iLO2 takes ~20s for DHE
     ctx.set_verify(SSL.VERIFY_NONE, lambda *a: True)
 
-    sock = socket.create_connection((hostname, 443), timeout=15)
+    sock = open_socket(hostname, 443, timeout=15)
     conn = SSL.Connection(ctx, sock)
     conn.set_connect_state()
 
@@ -126,10 +154,13 @@ def https_get(hostname: str, path: str, headers: dict[str, str] | None = None) -
 
     while True:
         try:
-            r, _, _ = select.select([sock], [], [], 5)
-            if not r:
-                break
-            chunk = conn.recv(8192)
+            # pyOpenSSL may already hold decrypted bytes that the raw socket
+            # won't signal via select(); drain those before waiting.
+            if not conn.pending():
+                r, _, _ = select.select([sock], [], [], 15)
+                if not r:
+                    break
+            chunk = conn.recv(65536)
             if not chunk:
                 break
             data += chunk
@@ -145,7 +176,7 @@ def https_get(hostname: str, path: str, headers: dict[str, str] | None = None) -
 
             # Detect end of response
             if headers_done:
-                if is_chunked and b"\r\n0\r\n" in data:
+                if is_chunked and data.endswith(b"\r\n0\r\n\r\n"):
                     break
                 elif content_length >= 0:
                     body_start = data.index(b"\r\n\r\n") + 4

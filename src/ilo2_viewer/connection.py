@@ -11,6 +11,7 @@ import threading
 from typing import TYPE_CHECKING, Callable
 
 from .rc4 import RC4
+from .ssl_config import open_socket
 from .dvc import DVCDecoder
 from .input_handler import InputHandler
 from .mouse_sync import MouseSync
@@ -103,12 +104,10 @@ class Connection:
         self._emit_status(1, "Connecting")
 
         try:
-            self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             import struct
+            self._socket = open_socket(self._host, self._port, timeout=10)
             self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                      struct.pack("ii", 1, 0))
-            self._socket.settimeout(10)
-            self._socket.connect((self._host, self._port))
             self._socket.settimeout(None)
             self._emit_status(1, "Online")
 
